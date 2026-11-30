@@ -84,7 +84,7 @@ begin
     PostMessage(Wnd, WM_APP_QUIT, 0, 0);
   Wnd := FindWindowByClassName('SilkScroll.Settings');
   if Wnd <> 0 then
-    PostMessage(Wnd, WM_CLOSE, 0, 0);
+    PostMessage(Wnd, WM_APP_QUIT, 0, 0);
   for I := 1 to 100 do
   begin
     if not CheckForMutexes('Local\SilkScroll.Engine,Local\SilkScroll.Settings') then

@@ -34,6 +34,9 @@ jobs:
       - name: Test
         run: cargo test
 
+      - name: Probe tests
+        run: cargo test --example wheel_probe
+
       - name: Build release
         run: cargo build --release
 

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsIconic, PostMessageW, SW_RESTORE, SetForegroundWindow, ShowWindow, WM_APP, WM_CLOSE,
+    FindWindowW, IsIconic, PostMessageW, SW_RESTORE, SetForegroundWindow, ShowWindow, WM_APP,
 };
 
 use crate::target::{pid_of, process_path};
@@ -112,7 +112,8 @@ pub fn quit_all(timeout: Duration) -> bool {
     unsafe {
         let settings = FindWindowW(wide(SETTINGS_CLASS).as_ptr(), std::ptr::null());
         if !settings.is_null() {
-            PostMessageW(settings, WM_CLOSE, 0, 0);
+            // Not WM_CLOSE: that one may ask about an unsaved change.
+            PostMessageW(settings, WM_APP_QUIT, 0, 0);
         }
     }
     let engine_gone = wait_until_free(ENGINE_MUTEX, timeout);

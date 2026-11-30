@@ -5,8 +5,8 @@
 //! the new modification time and reloads.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::time::SystemTime;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
 use serde::{Deserialize, Serialize};
@@ -29,7 +29,9 @@ pub struct Profile {
     /// Upper bound for that speed-up, as a multiple of the step size.
     pub acceleration_max: f64,
     pub easing: Easing,
-    /// Pulse only: how much longer the glide is than the push.
+    /// Ease-out only: how front-loaded each glide is. Higher values cover
+    /// more of the distance right away and fade out longer; 3 is a classic
+    /// cubic ease-out.
     pub tail_to_head_ratio: f64,
     pub horizontal_smoothing: bool,
     /// Shift + wheel scrolls sideways, even in apps that don't support it.
@@ -45,7 +47,7 @@ impl Default for Profile {
             animation_time_ms: 360.0,
             acceleration_delta_ms: 70.0,
             acceleration_max: 3.0,
-            easing: Easing::Pulse,
+            easing: Easing::EaseOut,
             tail_to_head_ratio: 3.0,
             horizontal_smoothing: true,
             shift_for_horizontal: false,
@@ -58,7 +60,7 @@ pub const LIMITS_STEP_SIZE: (f64, f64) = (10.0, 1000.0);
 pub const LIMITS_ANIMATION_TIME: (f64, f64) = (50.0, 2000.0);
 pub const LIMITS_ACCELERATION_DELTA: (f64, f64) = (0.0, 500.0);
 pub const LIMITS_ACCELERATION_MAX: (f64, f64) = (1.0, 20.0);
-pub const LIMITS_TAIL_RATIO: (f64, f64) = (1.0, 20.0);
+pub const LIMITS_TAIL_RATIO: (f64, f64) = (1.5, 10.0);
 
 impl Profile {
     /// Clamps every value into a range the engine can work with, so a
@@ -108,6 +110,10 @@ pub struct Config {
     /// Don't touch scrolling inside fullscreen apps, which are mostly games
     /// that treat every wheel event as a whole notch.
     pub skip_fullscreen_apps: bool,
+    /// Also smooth wheel events that other programs inject (AutoHotkey,
+    /// remappers, remote-control tools). Off by default: they usually scroll
+    /// exactly the amount they mean to. Config file only.
+    pub smooth_injected_input: bool,
     pub defaults: Profile,
     /// Per-app profiles keyed by lowercase exe name, e.g. `chrome.exe`.
     pub apps: BTreeMap<String, Profile>,
@@ -127,6 +133,7 @@ impl Default for Config {
             show_tray_icon: true,
             ignore_touchpad: true,
             skip_fullscreen_apps: true,
+            smooth_injected_input: false,
             defaults: Profile::default(),
             apps: BTreeMap::new(),
             app_paths: BTreeMap::new(),
@@ -181,7 +188,7 @@ impl Config {
         let untouched = !d.shift_for_horizontal
             && !d.reverse_direction
             && d.horizontal_smoothing
-            && d.easing == Easing::Pulse
+            && d.easing == Easing::EaseOut
             && PREVIOUS_DEFAULTS.contains(&(
                 d.step_size_px,
                 d.animation_time_ms,
@@ -209,6 +216,9 @@ impl Config {
 /// Parses, clamps and upgrades a config. The flag says whether an upgrade
 /// happened.
 fn parse(text: &str) -> serde_json::Result<(Config, bool)> {
+    // Editors such as PowerShell 5.1's `Set-Content -Encoding UTF8` start the
+    // file with a byte order mark, which serde_json rejects.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut cfg = serde_json::from_str::<Config>(text)?.sanitized();
     let upgraded = cfg.upgrade();
     Ok((cfg, upgraded))
@@ -226,8 +236,11 @@ pub fn config_path() -> PathBuf {
 #[derive(Debug)]
 pub enum ReadError {
     Missing,
-    /// Not valid JSON, or caught halfway through being written.
+    /// Not valid JSON (or not UTF-8), or caught halfway through being written.
     Invalid,
+    /// The file couldn't be read at all, for example because another program
+    /// has it locked. Says nothing about its contents.
+    Io,
 }
 
 /// Reads the config file as it is right now, without fixing anything.
@@ -238,47 +251,109 @@ pub fn read() -> Result<Config, ReadError> {
 }
 
 fn read_file() -> Result<(Config, bool), ReadError> {
-    match fs::read_to_string(config_path()) {
-        Ok(text) => parse(&text).map_err(|_| ReadError::Invalid),
+    read_path(&config_path())
+}
+
+fn read_path(path: &Path) -> Result<(Config, bool), ReadError> {
+    match fs::read(path) {
+        Ok(bytes) => parse(&decode(bytes)?).map_err(|_| ReadError::Invalid),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Err(ReadError::Missing),
-        Err(_) => Err(ReadError::Invalid),
+        Err(_) => Err(ReadError::Io),
     }
+}
+
+/// Text of a config file: UTF-8 (a byte-order mark is stripped later), or
+/// UTF-16 with a byte-order mark, which Windows PowerShell 5.1 writes by
+/// default.
+fn decode(bytes: Vec<u8>) -> Result<String, ReadError> {
+    let utf16 = |data: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = data.chunks_exact(2).map(|c| unit([c[0], c[1]])).collect();
+        String::from_utf16(&units).map_err(|_| ReadError::Invalid)
+    };
+    match bytes.as_slice() {
+        [0xFF, 0xFE, rest @ ..] if rest.len() % 2 == 0 => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] if rest.len() % 2 == 0 => utf16(rest, u16::from_be_bytes),
+        _ => String::from_utf8(bytes).map_err(|_| ReadError::Invalid),
+    }
+}
+
+/// Where the config [`load`] returned came from.
+#[derive(Debug, PartialEq)]
+pub enum Loaded {
+    /// The file, or a new file with defaults on first run.
+    File,
+    /// The file was broken. It was moved to this path and replaced with
+    /// defaults, so the user can be told.
+    Moved(PathBuf),
+    /// The file couldn't be read (another program has it locked, say), or a
+    /// broken file couldn't be moved aside. The defaults are only in memory:
+    /// nothing may be saved until the file can be read again.
+    Unread,
 }
 
 /// Loads the config at startup, creating it with defaults on first run and
 /// saving it back if it was upgraded from an older version. A file that still
-/// can't be parsed after a few tries is moved aside to `config.bad.json`
-/// instead of being lost.
-pub fn load() -> Config {
+/// can't be parsed after a few tries is moved aside to
+/// `config.bad-<unix seconds>.json` and replaced with defaults.
+pub fn load() -> (Config, Loaded) {
     for attempt in 0..3 {
         match read_file() {
             Ok((cfg, upgraded)) => {
                 if upgraded {
                     let _ = save(&cfg);
                 }
-                return cfg;
+                return (cfg, Loaded::File);
             }
             Err(ReadError::Missing) => break,
-            Err(ReadError::Invalid) if attempt < 2 => std::thread::sleep(std::time::Duration::from_millis(150)),
+            Err(_) if attempt < 2 => std::thread::sleep(std::time::Duration::from_millis(150)),
             Err(ReadError::Invalid) => {
-                let path = config_path();
-                let _ = fs::rename(&path, path.with_file_name("config.bad.json"));
+                if let Some((bad, cfg)) = quarantine() {
+                    return (cfg, Loaded::Moved(bad));
+                }
+                return (Config { welcome_shown: true, ..Config::default() }, Loaded::Unread);
             }
+            Err(ReadError::Io) => return (Config { welcome_shown: true, ..Config::default() }, Loaded::Unread),
         }
     }
     let cfg = Config::default();
     let _ = save(&cfg);
-    cfg
+    (cfg, Loaded::File)
+}
+
+/// Moves a broken config file aside to `config.bad-<unix seconds>.json` and
+/// saves defaults in its place, keeping "Start with Windows" as the registry
+/// has it so a reset doesn't quietly turn it back on. Returns the copy's path
+/// and the new config, or `None` (and changes nothing) if the file couldn't be
+/// moved: a file we couldn't keep a copy of is never overwritten.
+pub fn quarantine() -> Option<(PathBuf, Config)> {
+    let bad = bad_copy_path();
+    fs::rename(config_path(), &bad).ok()?;
+    let cfg = Config { start_with_windows: crate::autostart::registered(), ..Config::default() };
+    let _ = save(&cfg);
+    Some((bad, cfg))
+}
+
+/// A name for a broken config that doesn't replace an earlier broken copy.
+fn bad_copy_path() -> PathBuf {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    (now..)
+        .map(|secs| config_dir().join(format!("config.bad-{secs}.json")))
+        .find(|p| !p.exists())
+        .expect("endless range")
 }
 
 /// Writes to a temporary file first and renames it over the old one, so the
-/// engine never reads a half-written config.
+/// engine never reads a half-written config. The temporary file is named
+/// after this process, so the engine and the settings window saving at the
+/// same moment can't write into each other's copy.
 pub fn save(cfg: &Config) -> io::Result<()> {
     let path = config_path();
     fs::create_dir_all(config_dir())?;
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     fs::write(&tmp, cfg.to_json())?;
-    fs::rename(&tmp, &path)
+    fs::rename(&tmp, &path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 pub fn modified_time() -> Option<SystemTime> {
@@ -298,13 +373,14 @@ mod tests {
         assert_eq!(p.acceleration_delta_ms, 70.0);
         assert_eq!(p.acceleration_max, 3.0);
         assert_eq!(p.tail_to_head_ratio, 3.0);
-        assert_eq!(p.easing, Easing::Pulse);
+        assert_eq!(p.easing, Easing::EaseOut);
         assert!(!p.shift_for_horizontal);
         assert!(p.horizontal_smoothing);
         assert!(!p.reverse_direction);
 
         let cfg = Config::default();
         assert!(cfg.enabled);
+        assert!(!cfg.smooth_injected_input);
         // Release builds start with Windows by default; debug builds don't,
         // so `cargo run` never registers a target\debug exe at sign-in.
         assert_eq!(cfg.start_with_windows, cfg!(not(debug_assertions)));
@@ -329,6 +405,8 @@ mod tests {
             let (cfg, upgraded) = parse(&text).unwrap();
             assert!(upgraded, "{version}");
             assert_eq!(cfg.defaults, Profile::default(), "{version}");
+            // Their "pulse" easing loads as today's ease-out.
+            assert_eq!(cfg.defaults.easing, Easing::EaseOut, "{version}");
             assert_eq!(cfg.config_version, CONFIG_VERSION);
             // App profiles are the user's own choices and stay as they are.
             assert_eq!(cfg.profile_for("code.exe").step_size_px, 80.0);
@@ -430,9 +508,45 @@ mod tests {
     }
 
     #[test]
+    fn a_byte_order_mark_is_ignored() {
+        let cfg = Config::from_json("\u{feff}{\"enabled\":false}").unwrap();
+        assert!(!cfg.enabled);
+    }
+
+    #[test]
+    fn only_bad_contents_count_as_invalid() {
+        let dir = std::env::temp_dir().join(format!("silkscroll-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            fs::write(&path, bytes).unwrap();
+            path
+        };
+        assert!(matches!(read_path(&dir.join("none.json")), Err(ReadError::Missing)));
+        // A folder can't be read as a file: an I/O error, not a broken config.
+        assert!(matches!(read_path(&dir), Err(ReadError::Io)));
+        assert!(matches!(read_path(&file("bad.json", b"{ not json")), Err(ReadError::Invalid)));
+        assert!(read_path(&file("bom.json", "\u{feff}{}".as_bytes())).is_ok());
+        // Windows PowerShell 5.1 writes UTF-16 with a byte-order mark.
+        let utf16: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain(r#"{ "enabled": false }"#.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        let (cfg, _) = read_path(&file("utf16.json", &utf16)).unwrap();
+        assert!(!cfg.enabled);
+        assert!(matches!(read_path(&file("odd.json", &[0xFF, 0xFE, b'{'])), Err(ReadError::Invalid)));
+        let utf16be: Vec<u8> = [0xFE, 0xFF]
+            .into_iter()
+            .chain(r#"{ "enabled": false }"#.encode_utf16().flat_map(u16::to_be_bytes))
+            .collect();
+        assert!(!read_path(&file("utf16be.json", &utf16be)).unwrap().0.enabled);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn json_round_trip_is_lossless() {
         let mut cfg = Config::default();
-        cfg.defaults.easing = Easing::EaseOut;
+        cfg.defaults.easing = Easing::Linear;
         cfg.set_app_enabled("game.exe", false);
         assert_eq!(Config::from_json(&cfg.to_json()).unwrap(), cfg);
     }

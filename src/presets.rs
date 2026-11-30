@@ -31,7 +31,9 @@ pub const PRESETS: [Preset; 5] = [
         animation_time_ms: 600.0,
         acceleration_delta_ms: 70.0,
         acceleration_max: 3.0,
-        tail_to_head_ratio: 5.0,
+        // With ease-out, a higher ratio front-loads the glide, which would
+        // undo the longer time; 3 keeps the whole glide stretched.
+        tail_to_head_ratio: 3.0,
     },
     Preset {
         name: "Responsive",
@@ -71,7 +73,7 @@ impl Preset {
         profile.acceleration_delta_ms = self.acceleration_delta_ms;
         profile.acceleration_max = self.acceleration_max;
         profile.tail_to_head_ratio = self.tail_to_head_ratio;
-        profile.easing = Easing::Pulse;
+        profile.easing = Easing::EaseOut;
     }
 
     fn matches(&self, profile: &Profile) -> bool {
