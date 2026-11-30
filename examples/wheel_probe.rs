@@ -22,8 +22,10 @@
 //! - `--seconds S` sets how long to listen (default: 10 s without `--inject`,
 //!   otherwise until 1 s after the last action). `--verbose` prints every event.
 //! - Safety checks, each timed from the first notch. A correct engine gets no
-//!   SilkScroll ("SILK") event after the trigger (after a click, rarely one:
-//!   a frame already queued behind a click whose delivery was delayed):
+//!   SilkScroll ("SILK") event after the trigger, except sometimes one after a
+//!   click or the Ctrl press: a frame that was already on its way through
+//!   Windows when the key or button went down (a few wheel units; apps that
+//!   add up deltas to whole notches, such as browsers, ignore it):
 //!   - `--leave-after MS` opens window B to the right of A and moves the pointer
 //!     into B (later notches are skipped).
 //!   - `--ctrl-after MS` brings A to the foreground, then holds Ctrl for 150 ms.
