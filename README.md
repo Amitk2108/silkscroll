@@ -356,8 +356,9 @@ cargo run --release --example wheel_probe -- --inject 1 --ctrl-after 100     # a
 
 It also prints the gaps between events, how many display frames got no update, and for each notch when the
 first event arrived and when 50, 90 and 100% of it had. The safety checks report `0` SilkScroll events after
-the Ctrl press, the click or the move to a second window (after a click, rarely `1`: a frame already queued
-behind a click whose delivery was delayed). Without `--inject` the probe just listens for 10
+the Ctrl press, the click or the move to a second window. After a click or the Ctrl press it sometimes reports `1`:
+a frame that was already on its way through Windows when the key or button went down. That is a few wheel units,
+which apps that add up deltas to whole notches (browsers among them) ignore. Without `--inject` the probe just listens for 10
 seconds while you scroll over it yourself. Its own tests run with `cargo test --example wheel_probe`.
 
 ## Project layout
