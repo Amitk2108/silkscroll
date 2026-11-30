@@ -55,7 +55,7 @@ fn run_engine() {
             return;
         }
     };
-    let cfg = config::load();
+    let (cfg, loaded) = config::load();
     let engine = engine::start(&cfg);
-    tray::run(engine, cfg);
+    tray::run(engine, cfg, loaded);
 }

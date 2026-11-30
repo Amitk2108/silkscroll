@@ -1,6 +1,6 @@
 [package]
 name = "silkscroll"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Smooth scrolling for every Windows app"
@@ -15,6 +15,10 @@ categories = ["accessibility", "os::windows-apis"]
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_System_Registry", "Win32_Security", "Win32_UI_HiDpi", "Win32_Media", "Win32_System_RemoteDesktop", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+# Only for examples/wheel_probe.rs (QPC timestamps, DWM vblank timing, Ctrl+C handler).
+windows-sys = { version = "0.61.2", features = ["Win32_Graphics_Dwm", "Win32_System_Performance", "Win32_System_Console"] }
 
 [build-dependencies]
 embed-resource = "3.0.12"

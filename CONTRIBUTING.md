@@ -27,8 +27,9 @@ For larger changes, open an issue first so we can agree on the approach before y
    cargo build
    ```
 
-3. Run the debug build: `cargo run`. Exit any other copy of SilkScroll (and any other smooth-scrolling tool)
-   first; only one engine can run at a time.
+3. Run the debug build: `cargo run`. Exit any other smooth-scrolling tool first. Only one engine can run at a
+   time, so starting the debug build closes a running installed copy; start that again when you're done. Debug
+   builds never touch the *Start with Windows* registry value, so the installed copy's entry stays as it is.
 
 ### Testing with a separate config
 
@@ -68,7 +69,8 @@ cargo run -- --quit                         # stop a running engine
    in `Default`, add a `LIMITS_*` range and clamp it in `sanitized()` if it's a number, and extend the tests.
 2. `src/engine.rs` (or wherever it applies): use it.
 3. `src/settings.rs`: add the control, its position in `layout()`, the tooltip in `add_tooltips()`, show it in
-   `fill()`, and handle it in `on_control()`.
+   `fill()`, and handle it in `on_control()`. For a global (`Config`) setting, also add a `keep(...)` line in
+   `merge_edits()`, or a save from the settings window can undo a change made from the tray.
 4. `README.md`: add a row to the settings reference table.
 5. `CHANGELOG.md`: add an entry under *Unreleased*.
 

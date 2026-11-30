@@ -6,7 +6,7 @@
 //! once and the engine is told to reload.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ptr::null_mut;
 use std::time::SystemTime;
 
@@ -28,7 +28,7 @@ use windows_sys::Win32::UI::Controls::{
     TTM_ADDTOOLW, TTM_SETDELAYTIME, TTM_SETMAXTIPWIDTH, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
 };
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows_sys::Win32::UI::Shell::{
     SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
 };
@@ -36,10 +36,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{
     self, Config, LIMITS_ACCELERATION_DELTA, LIMITS_ACCELERATION_MAX, LIMITS_ANIMATION_TIME, LIMITS_STEP_SIZE,
-    LIMITS_TAIL_RATIO, Profile,
+    LIMITS_TAIL_RATIO, Profile, ReadError,
 };
 use crate::easing::Easing;
-use crate::instance::{self, SETTINGS_CLASS, WM_APP_RELOAD};
+use crate::instance::{self, SETTINGS_CLASS, WM_APP_QUIT, WM_APP_RELOAD};
 use crate::presets::{self, PRESETS};
 use crate::target::{exe_name, running_apps};
 use crate::tray::about_text;
@@ -58,6 +58,7 @@ const IDC_EASING: u16 = 160;
 const IDC_HORIZONTAL: u16 = 161;
 const IDC_SHIFT: u16 = 162;
 const IDC_REVERSE: u16 = 163;
+const IDC_TURN_ON: u16 = 164;
 const IDC_AUTOSTART: u16 = 170;
 const IDC_TRAY_ICON: u16 = 171;
 const IDC_TOUCHPAD: u16 = 172;
@@ -121,7 +122,7 @@ static FIELDS: [Field; ROW_COUNT] = [
     },
     Field {
         label: "Tail to head ratio [x]",
-        tip: "How much longer the glide slows down than it speeds up.\n4 means the slow-down takes four times as long.",
+        tip: "How front-loaded each glide is. Higher values cover most of the distance\nright away and then fade out more gently; 3 is a classic ease-out.",
         limits: LIMITS_TAIL_RATIO,
         get: |p| p.tail_to_head_ratio,
         set: |p, v| p.tail_to_head_ratio = v,
@@ -132,10 +133,19 @@ const HELP_TEXT: &str = "SilkScroll catches each notch of your mouse wheel and r
 Step size: how far one notch scrolls (100 is a normal notch).\n\
 Animation time: how long each glide lasts.\n\
 Acceleration delta / max: spin the wheel quickly to scroll faster, up to the max.\n\
-Tail to head ratio: how much longer the glide slows down than it speeds up.\n\n\
+Tail to head ratio: how front-loaded each glide is. Higher values cover most of the distance right away \
+and then fade out more gently; 3 is a classic ease-out.\n\n\
 Click + to give an app its own settings, or untick \"Enable for this app\" to leave it alone. \
-The tray icon menu can also turn SilkScroll off for the active app or for all apps.\n\n\
-Hold Ctrl while scrolling to zoom as usual; Ctrl, Alt and Win + wheel are never smoothed.\n\n\
+The tray icon menu can also turn SilkScroll off for the active app or for all apps, and shows why your last \
+scroll was or wasn't smoothed.\n\n\
+Some things are left alone on purpose: text boxes, lists, spin boxes and menus, which scroll in fixed steps; \
+WPF apps, remote desktop and virtual machine windows, and games (giving an app its own settings smooths these \
+anyway, except a game that has captured the pointer); and wheel input sent by other programs.\n\n\
+Hold Ctrl while scrolling to zoom as usual: Ctrl, Alt, Win and Shift + wheel, and the wheel while a mouse button \
+is held, pass through unchanged (Shift + wheel unless \"Shift + wheel scrolls horizontally\" is on). Pressing Ctrl, \
+Alt or Win (or Shift during vertical \
+scrolling), clicking, or moving the pointer to another app's window or onto a list, text box or similar control \
+stops a glide.\n\n\
 Settings are saved in %APPDATA%\\SilkScroll\\config.json.";
 
 /// Window handles of every control.
@@ -154,6 +164,10 @@ struct Controls {
     horizontal: HWND,
     shift: HWND,
     reverse: HWND,
+    /// "SilkScroll is turned off" and its "Turn on" button, shown while the
+    /// tray's "Disable for All Apps" is on.
+    off_notice: HWND,
+    turn_on: HWND,
     separator: HWND,
     autostart: HWND,
     tray_icon: HWND,
@@ -170,6 +184,9 @@ struct State {
     font: HFONT,
     glyph_font: HFONT,
     cfg: Config,
+    /// The config as the file had it when last read or saved, so a save can
+    /// tell which values were edited here (see [`merge_edits`]).
+    base: Config,
     /// `None` is "Default (All Applications)".
     selected: Option<String>,
     items: Vec<Option<String>>,
@@ -244,7 +261,13 @@ pub fn run() {
         let dpi = GetDpiForWindow(hwnd).max(96);
         center_window(hwnd, dpi);
 
-        let state = State::new(hwnd, dpi);
+        let Some((cfg, saved_time)) = open_config(hwnd) else {
+            DestroyWindow(hwnd);
+            return;
+        };
+        // The installer and `--quit` close the window with this message.
+        ChangeWindowMessageFilterEx(hwnd, WM_APP_QUIT, MSGFLT_ALLOW, null_mut());
+        let state = State::new(hwnd, dpi, cfg, saved_time);
         STATE.with(|cell| *cell.borrow_mut() = Some(state));
         with_state(|s| {
             s.layout();
@@ -406,7 +429,7 @@ fn file_icon(path: Option<&str>) -> HICON {
 }
 
 impl State {
-    fn new(hwnd: HWND, dpi: u32) -> State {
+    fn new(hwnd: HWND, dpi: u32, cfg: Config, saved_time: Option<SystemTime>) -> State {
         let c = Controls {
             list: create_child(
                 hwnd,
@@ -440,6 +463,8 @@ impl State {
             horizontal: checkbox(hwnd, "Horizontal smoothing", IDC_HORIZONTAL),
             shift: checkbox(hwnd, "Shift + wheel scrolls horizontally", IDC_SHIFT),
             reverse: checkbox(hwnd, "Reverse wheel direction", IDC_REVERSE),
+            off_notice: label(hwnd, "SilkScroll is turned off"),
+            turn_on: button(hwnd, "Turn on", IDC_TURN_ON),
             separator: create_child(hwnd, "STATIC", "", SS_ETCHEDHORZ, 0, 0),
             autostart: checkbox(hwnd, "Start with Windows", IDC_AUTOSTART),
             tray_icon: checkbox(hwnd, "Show tray icon", IDC_TRAY_ICON),
@@ -456,12 +481,13 @@ impl State {
             font: make_font("Segoe UI", 9, dpi),
             glyph_font: make_font("Segoe MDL2 Assets", 9, dpi),
             app_icon: make_icon(32, true),
-            cfg: config::load(),
+            base: cfg.clone(),
+            cfg,
             selected: None,
             items: Vec::new(),
             icons: HashMap::new(),
             save_pending: false,
-            saved_time: config::modified_time(),
+            saved_time,
         };
         state.sync_icons();
         state.add_tooltips();
@@ -522,7 +548,8 @@ impl State {
             add(c.add, "Add settings for an app");
             add(c.remove, "Remove the settings for this app");
             add(c.reset_all, "Reset every value of this profile");
-            add(c.easing, "Ease each notch in and out\ninstead of moving at a constant speed.");
+            add(c.easing, "Start each notch fast and ease it out\ninstead of moving at a constant speed.");
+            add(c.turn_on, "Turn smoothing back on for every app.");
             add(c.horizontal, "Smooth sideways scrolling too\n(tilt wheels and horizontal wheels).");
             add(
                 c.shift,
@@ -537,7 +564,7 @@ impl State {
             );
             add(
                 c.fullscreen,
-                "Don't smooth scrolling in borderless fullscreen apps,\nmostly games, which expect whole wheel notches.",
+                "Don't smooth scrolling in games, which expect whole wheel notches:\nborderless fullscreen apps, apps that capture the pointer,\nand games from Steam or the Xbox app. Fullscreen browsers are still smoothed.",
             );
         }
     }
@@ -558,6 +585,8 @@ impl State {
             (c.horizontal, 244, 300, 342, 24),
             (c.shift, 244, 328, 342, 24),
             (c.reverse, 244, 356, 342, 24),
+            (c.off_notice, 244, 386, 250, 28),
+            (c.turn_on, 500, 386, 86, 28),
             (c.separator, 14, 420, 572, 2),
             (c.autostart, 14, 434, 190, 24),
             (c.tray_icon, 214, 434, 190, 24),
@@ -680,6 +709,11 @@ impl State {
         set_checked(c.tray_icon, self.cfg.show_tray_icon);
         set_checked(c.touchpad, self.cfg.ignore_touchpad);
         set_checked(c.fullscreen, self.cfg.skip_fullscreen_apps);
+        let show = if self.cfg.enabled { SW_HIDE } else { SW_SHOW };
+        unsafe {
+            ShowWindow(c.off_notice, show);
+            ShowWindow(c.turn_on, show);
+        }
     }
 
     fn fill_field(&self, i: usize) {
@@ -702,12 +736,58 @@ impl State {
         if !self.save_pending {
             return;
         }
-        self.save_pending = false;
         self.cfg = std::mem::take(&mut self.cfg).sanitized();
+        // The tray may have saved a change since we last looked: keep it and
+        // apply only what was edited here on top.
+        let mut merged = false;
+        let time = config::modified_time();
+        if time != self.saved_time {
+            match config::read() {
+                Ok(disk) => {
+                    self.cfg = merge_edits(&self.base, &self.cfg, disk.clone());
+                    // From now on only what differs from this copy counts as
+                    // edited here, even if the save below fails and is retried.
+                    self.base = disk;
+                    self.saved_time = time;
+                    merged = true;
+                }
+                Err(ReadError::Missing) => {}
+                // Locked, or being edited by hand: never write over a file we
+                // couldn't read. Try again in a moment.
+                Err(_) => return self.retry_save(),
+            }
+        }
         if config::save(&self.cfg).is_ok() {
+            self.save_pending = false;
+            self.base = self.cfg.clone();
             self.saved_time = config::modified_time();
             instance::notify_engine(WM_APP_RELOAD);
+        } else {
+            self.retry_save();
         }
+        if merged {
+            self.show_config();
+        }
+    }
+
+    /// Keeps the change pending and tries to save it again shortly.
+    fn retry_save(&mut self) {
+        unsafe { SetTimer(self.hwnd, TIMER_SAVE, 1000, None) };
+    }
+
+    /// Saves a pending change before the window closes, trying a few times
+    /// over half a second. Returns whether nothing is left unsaved.
+    fn save_before_close(&mut self) -> bool {
+        for attempt in 0..3 {
+            self.save_now();
+            if !self.save_pending {
+                return true;
+            }
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        }
+        false
     }
 
     /// Picks up changes made elsewhere, such as the tray menu.
@@ -717,14 +797,20 @@ impl State {
         }
         let time = config::modified_time();
         if time != self.saved_time {
-            self.saved_time = time;
             if let Ok(cfg) = config::read() {
+                self.saved_time = time;
+                self.base = cfg.clone();
                 self.cfg = cfg;
-                self.sync_icons();
-                self.refresh_list();
-                self.fill();
+                self.show_config();
             }
         }
+    }
+
+    /// Updates every control after `cfg` was replaced.
+    fn show_config(&mut self) {
+        self.sync_icons();
+        self.refresh_list();
+        self.fill();
     }
 
     fn select_index(&mut self, index: usize) {
@@ -812,12 +898,7 @@ impl State {
             }
             IDC_EASING => {
                 let on = is_checked(c.easing);
-                let p = self.profile_mut();
-                p.easing = match (on, p.easing) {
-                    (true, Easing::Linear) => Easing::Pulse,
-                    (true, kept) => kept,
-                    (false, _) => Easing::Linear,
-                };
+                self.profile_mut().easing = if on { Easing::EaseOut } else { Easing::Linear };
                 self.fill();
                 self.schedule_save();
             }
@@ -842,6 +923,13 @@ impl State {
             }
             IDC_TRAY_ICON => {
                 self.cfg.show_tray_icon = is_checked(c.tray_icon);
+                self.schedule_save();
+            }
+            IDC_TURN_ON => {
+                self.cfg.enabled = true;
+                // The button hides itself; keep the keyboard focus visible.
+                unsafe { SetFocus(c.enable) };
+                self.fill();
                 self.schedule_save();
             }
             IDC_TOUCHPAD => {
@@ -912,6 +1000,76 @@ impl State {
             }
         }
     }
+}
+
+/// The settings to show, as read from the file and its modification time. A
+/// broken file is only replaced with defaults if the user agrees (a copy is
+/// kept), and a file that can't be read right now is left alone: `None` then
+/// means the window shouldn't open.
+fn open_config(hwnd: HWND) -> Option<(Config, Option<SystemTime>)> {
+    for attempt in 0..3 {
+        let time = config::modified_time();
+        match config::read() {
+            Ok(cfg) => return Some((cfg, time)),
+            Err(ReadError::Missing) => return Some((Config::default(), None)),
+            Err(_) if attempt < 2 => std::thread::sleep(std::time::Duration::from_millis(150)),
+            Err(ReadError::Io) => {
+                let text = "SilkScroll can't open its settings file right now because another program is using it.\n\n\
+                            Try again in a moment.";
+                message_box(hwnd, text, "SilkScroll", MB_OK | MB_ICONWARNING);
+            }
+            Err(ReadError::Invalid) => {
+                let text = "SilkScroll's settings file (config.json) has an error, so your settings can't be shown.\n\n\
+                            Reset to the default settings? A copy of the current file is kept next to it.";
+                if message_box(hwnd, text, "SilkScroll", MB_YESNO | MB_ICONWARNING) == IDYES {
+                    let Some((_, cfg)) = config::quarantine() else {
+                        let text = "SilkScroll couldn't replace config.json because another program is using it.\n\n\
+                                    Close that program and try again.";
+                        message_box(hwnd, text, "SilkScroll", MB_OK | MB_ICONWARNING);
+                        return None;
+                    };
+                    instance::notify_engine(WM_APP_RELOAD);
+                    return Some((cfg, config::modified_time()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Applies the changes that turned `base` into `mine` to `disk`, a newer copy
+/// of the file saved by someone else (the tray), and keeps everything else
+/// from `disk`. Edits here touch one profile or one global option at a time,
+/// so comparing whole profiles is fine-grained enough.
+fn merge_edits(base: &Config, mine: &Config, mut disk: Config) -> Config {
+    fn keep<T: PartialEq + Clone>(base: &T, mine: &T, disk: &mut T) {
+        if base != mine {
+            *disk = mine.clone();
+        }
+    }
+    fn keep_entries<V: PartialEq + Clone>(
+        base: &BTreeMap<String, V>,
+        mine: &BTreeMap<String, V>,
+        disk: &mut BTreeMap<String, V>,
+    ) {
+        for key in base.keys().chain(mine.keys()) {
+            if base.get(key) != mine.get(key) {
+                match mine.get(key) {
+                    Some(value) => disk.insert(key.clone(), value.clone()),
+                    None => disk.remove(key),
+                };
+            }
+        }
+    }
+    keep(&base.enabled, &mine.enabled, &mut disk.enabled);
+    keep(&base.start_with_windows, &mine.start_with_windows, &mut disk.start_with_windows);
+    keep(&base.show_tray_icon, &mine.show_tray_icon, &mut disk.show_tray_icon);
+    keep(&base.ignore_touchpad, &mine.ignore_touchpad, &mut disk.ignore_touchpad);
+    keep(&base.skip_fullscreen_apps, &mine.skip_fullscreen_apps, &mut disk.skip_fullscreen_apps);
+    keep(&base.defaults, &mine.defaults, &mut disk.defaults);
+    keep_entries(&base.apps, &mine.apps, &mut disk.apps);
+    keep_entries(&base.app_paths, &mine.app_paths, &mut disk.app_paths);
+    disk
 }
 
 // ---------------------------------------------------------------------------
@@ -1079,7 +1237,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             0
         }
         WM_CLOSE => {
-            with_state(|s| s.save_now());
+            // Ask before dropping a change that couldn't be saved (the
+            // question pumps messages, so it runs outside the state borrow).
+            if with_state(|s| s.save_before_close()) == Some(false) {
+                let text = "Your last change couldn't be saved, because config.json is in use by another program or \
+                            has an error.\n\nClose anyway?";
+                if message_box(hwnd, text, "SilkScroll", MB_YESNO | MB_ICONWARNING) != IDYES {
+                    return 0;
+                }
+            }
+            unsafe { DestroyWindow(hwnd) };
+            0
+        }
+        // Closing for an update or `--quit`: save what can be saved, never ask.
+        WM_APP_QUIT => {
+            with_state(|s| s.save_before_close());
             unsafe { DestroyWindow(hwnd) };
             0
         }
@@ -1093,7 +1265,45 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 #[cfg(test)]
 mod tests {
-    use super::format_value;
+    use super::*;
+
+    #[test]
+    fn a_save_keeps_what_the_tray_changed_meanwhile() {
+        let base = Config::default();
+        let mut mine = base.clone();
+        mine.defaults.step_size_px = 200.0;
+        mine.add_app("code.exe", Some("code.exe"));
+
+        // Meanwhile the tray switched chrome off and SilkScroll off.
+        let mut disk = base.clone();
+        disk.set_app_enabled("chrome.exe", false);
+        disk.enabled = false;
+
+        let merged = merge_edits(&base, &mine, disk);
+        assert_eq!(merged.defaults.step_size_px, 200.0);
+        assert!(merged.apps.contains_key("code.exe"));
+        assert_eq!(merged.app_paths["code.exe"], "code.exe");
+        assert!(!merged.profile_for("chrome.exe").enabled);
+        assert!(!merged.enabled);
+    }
+
+    #[test]
+    fn a_save_applies_removals_and_global_options() {
+        let mut base = Config::default();
+        base.add_app("code.exe", Some("code.exe"));
+        let mut mine = base.clone();
+        mine.remove_app("code.exe");
+        mine.enabled = !base.enabled;
+
+        let mut disk = base.clone();
+        disk.show_tray_icon = !base.show_tray_icon;
+
+        let merged = merge_edits(&base, &mine, disk);
+        assert!(!merged.apps.contains_key("code.exe"));
+        assert!(!merged.app_paths.contains_key("code.exe"));
+        assert_eq!(merged.enabled, mine.enabled);
+        assert_eq!(merged.show_tray_icon, !base.show_tray_icon);
+    }
 
     #[test]
     fn values_are_shown_without_needless_decimals() {
